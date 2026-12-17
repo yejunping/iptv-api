@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import pytz
 
 from utils.performance import PERFORMANCE_MODES, get_performance_settings
+from utils.process import no_window_process_kwargs
+from utils.resources import resource_path
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,7 @@ def _get_command_output(args: list[str]) -> str:
             text=True,
             check=True,
             timeout=5,
+            **no_window_process_kwargs(),
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return ""
@@ -218,22 +221,6 @@ def _get_primary_ipv4() -> str | None:
     return None
 
 
-def resource_path(relative_path, persistent=False):
-    """
-    Get the resource path
-    """
-    base_path = os.path.abspath(".")
-    total_path = os.path.join(base_path, relative_path)
-    if persistent or os.path.exists(total_path):
-        return total_path
-    else:
-        try:
-            base_path = sys._MEIPASS
-            return os.path.join(base_path, relative_path)
-        except Exception:
-            return total_path
-
-
 def get_resolution_value(resolution_str):
     """
     Get resolution value from string
@@ -260,6 +247,7 @@ class ConfigManager:
         self._user_config_path = user_config_path
         self._environ = os.environ if environ is None else environ
         self._sources = {}
+        self._detected_public_domain = None
         self.load()
         self.override_config_with_env()
         self.validate()
@@ -592,7 +580,7 @@ class ConfigManager:
 
     @property
     def open_subscribe_epg(self):
-        return self.config.getboolean("Settings", "open_subscribe_epg", fallback=True)
+        return self.config.getboolean("Settings", "open_subscribe_epg", fallback=False)
 
     @property
     def speed_test_limit(self):
@@ -686,20 +674,22 @@ class ConfigManager:
         cfg = self.config.get("Settings", "public_domain", fallback="127.0.0.1")
         if cfg and cfg != "127.0.0.1":
             return cfg
-        if address := _get_primary_ipv4():
-            return address
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                s.connect(("8.8.8.8", 80))
-                ip = s.getsockname()[0]
-            finally:
-                s.close()
-            if ip and not ip.startswith("127."):
-                return ip
-        except Exception:
-            pass
-        return cfg
+        if self._detected_public_domain is None:
+            self._detected_public_domain = _get_primary_ipv4()
+            if not self._detected_public_domain:
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        s.connect(("8.8.8.8", 80))
+                        ip = s.getsockname()[0]
+                    finally:
+                        s.close()
+                    if ip and not ip.startswith("127."):
+                        self._detected_public_domain = ip
+                except Exception:
+                    pass
+            self._detected_public_domain = self._detected_public_domain or cfg
+        return self._detected_public_domain
 
     @property
     def public_port(self):
@@ -765,6 +755,7 @@ class ConfigManager:
         """
         Load the config
         """
+        self._detected_public_domain = None
         self.config = configparser.ConfigParser(interpolation=None)
         if self._user_config_path is None:
             self._user_config_path = resource_path(
@@ -810,10 +801,12 @@ class ConfigManager:
                 for env_name in candidates:
                     env_val = self._environ.get(env_name)
                     if env_val is not None:
-                        # Compose expands `${PUBLIC_URL:-}` to an empty string
-                        # when it is not configured. Treat that value as absent
-                        # so a URL saved in the mounted config remains effective.
-                        if key == "public_url" and not str(env_val).strip():
+                        # Empty Compose placeholders must not clear values saved
+                        # in the mounted configuration.
+                        if (
+                            key in {"public_url", "http_proxy"}
+                            and not str(env_val).strip()
+                        ):
                             continue
                         self.config.set(section, key, env_val)
                         self._sources[(section, key)] = f"环境变量 {env_name}"

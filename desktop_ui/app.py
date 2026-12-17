@@ -6,14 +6,20 @@ from PySide6.QtGui import QFontDatabase, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 from qfluentwidgets import Theme, setFontFamilies, setTheme, setThemeColor
 
+from desktop_ui.runtime import RuntimeDirectoryError, prepare_runtime_directory
+
 
 def _prepare_runtime():
     QCoreApplication.setOrganizationName("IPTV-API")
     QCoreApplication.setApplicationName("IPTV-API Desktop")
-    if getattr(sys, "frozen", False):
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        os.makedirs(data_dir, exist_ok=True)
-        os.chdir(data_dir)
+    data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    saved_directory = str(QSettings().value("runtime/data_directory", "") or "").strip()
+    prepare_runtime_directory(
+        sys.argv,
+        fallback_directory=data_dir,
+        prefer_executable_directory=sys.platform == "win32",
+        saved_directory=saved_directory,
+    )
 
 
 def _copy_runtime_resources():
@@ -48,17 +54,47 @@ def _confirm_update_launch():
         pass
 
 
+def _verify_runtime():
+    if sys.platform == "win32":
+        import win32api
+        import win32con
+        import win32gui
+
+    return 0
+
+
 def main():
-    _prepare_runtime()
+    if "--verify-runtime" in sys.argv:
+        return _verify_runtime()
+    try:
+        _prepare_runtime()
+    except RuntimeDirectoryError as exc:
+        app = QApplication(sys.argv)
+        QMessageBox.critical(None, "IPTV API", str(exc))
+        return 2
     if "--service" in sys.argv:
         _copy_runtime_resources()
         from service.app import run_service
-        run_service()
+        try:
+            parent_index = sys.argv.index("--parent-pid") + 1
+            parent_pid = int(sys.argv[parent_index])
+        except (ValueError, IndexError):
+            parent_pid = 0
+        run_service(parent_pid=parent_pid)
         return 0
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationDisplayName("IPTV API")
     app.setQuitOnLastWindowClosed(False)
+    from desktop_ui.single_instance import bind_activation, create_single_instance_server
+
+    try:
+        single_instance = create_single_instance_server()
+    except RuntimeError as exc:
+        QMessageBox.critical(None, "IPTV API", str(exc))
+        return 2
+    if single_instance is None:
+        return 0
     _configure_fonts()
     try:
         _copy_runtime_resources()
@@ -73,6 +109,7 @@ def main():
     setTheme({"dark": Theme.DARK, "light": Theme.LIGHT}.get(theme, Theme.AUTO))
     setThemeColor("#0E5CAD")
     window = MainWindow()
+    bind_activation(single_instance, window.show_and_raise)
     window.show()
     _confirm_update_launch()
     return app.exec()

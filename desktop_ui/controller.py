@@ -71,8 +71,7 @@ class UpdateWorker(QObject):
 
     def _progress(self, title, progress, finished=False, url=None, now=None):
         timestamp = time.monotonic()
-        channel_completed = isinstance(url, dict) and url.get("status") == "completed"
-        if not finished and not channel_completed and timestamp - self._last_progress_emit < 0.1:
+        if not finished and timestamp - self._last_progress_emit < 0.1:
             return
         self._last_progress_emit = timestamp
         self.progress.emit(str(title), int(progress), bool(finished), url, now)
@@ -179,7 +178,7 @@ class OperationWorker(QObject):
 
     def _progress(self, current: int, total: int, name: str):
         percent = int(current / total * 100) if total else 0
-        if percent < self._last_progress:
+        if percent <= self._last_progress:
             return
         self._last_progress = percent
         self.progress.emit(name, percent)
@@ -438,6 +437,8 @@ class ServiceProcessController(QObject):
         self.owns_process = False
 
     def start(self):
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            return
         if self._port_open(config.app_port):
             self.status_changed.emit("external")
             return
@@ -445,14 +446,19 @@ class ServiceProcessController(QObject):
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.process.setWorkingDirectory(os.path.abspath("."))
         self.process.setProcessEnvironment(QProcessEnvironment.systemEnvironment())
+        service_arguments = ["--parent-pid", str(os.getpid())]
         if getattr(sys, "frozen", False):
             self.process.setProgram(sys.executable)
-            self.process.setArguments(["--service"])
+            self.process.setArguments(["--service", *service_arguments])
         else:
             self.process.setProgram(sys.executable)
-            self.process.setArguments([os.path.abspath("service/app.py")])
+            self.process.setArguments([
+                os.path.abspath("service/app.py"),
+                *service_arguments,
+            ])
         environment = self.process.processEnvironment()
         environment.insert("IPTV_API_SKIP_VERSION_CHECK", "1")
+        environment.insert("PYTHONIOENCODING", "utf-8:replace")
         self.process.setProcessEnvironment(environment)
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.started.connect(lambda: self.status_changed.emit("running"))
